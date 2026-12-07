@@ -13,6 +13,19 @@ async function waveformAudioBytes(source){
  return response.arrayBuffer();
 }
 
+let decodedSource, decodedRecording;
+function decodeRecording(source){
+ if(source!==decodedSource){
+  decodedSource=source;
+  decodedRecording=waveformAudioBytes(source).then(bytes=>{
+   waveContext ||= new (window.AudioContext||window.webkitAudioContext)();
+   return waveContext.decodeAudioData(bytes);
+  });
+  decodedRecording.catch(()=>{if(decodedSource===source)decodedSource=null;});
+ }
+ return decodedRecording;
+}
+
 function setWaveStatus(key){
  const el=$('waveStatus');
  el.dataset.i18n=key;
@@ -28,10 +41,8 @@ async function loadWaveform(){
  try{
   if(!waveCache.has(source)){
    const pending=(async()=>{
-    const bytes=await waveformAudioBytes(source);
-    waveContext ||= new (window.AudioContext||window.webkitAudioContext)();
-    const buffer=await waveContext.decodeAudioData(bytes);
-    // Keep a compact min/max envelope rather than retaining decoded audio.
+    const buffer=await decodeRecording(source);
+    // Only the latest recording is retained alongside the cached envelopes.
     const count=6000, peaks=new Float32Array(count*2);
     for(let channel=0;channel<buffer.numberOfChannels;channel++){
      const samples=buffer.getChannelData(channel);

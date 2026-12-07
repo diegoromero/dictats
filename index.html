@@ -718,7 +718,7 @@ function render(){ $('phraseTitle').textContent=t('phrase',{n:phrase+1});$('dura
  const root=$('sentence');root.replaceChildren();words(phrase).forEach((word,i)=>{const b=document.createElement('button');b.className='word';b.textContent=word;b.dataset.word=i;b.lang='ca';b.onclick=e=>selectWord(i,e.shiftKey);root.appendChild(b);root.append(' ');});paint();renderEditor();}
 function paint(){const position=playbackPosition();let active=-1;times[phrase].forEach(([a,b],i)=>{if(position>=a&&position<b)active=i;});$('sentence').querySelectorAll('.word').forEach((el,i)=>{el.classList.toggle('selected',i>=chosen[0]&&i<=chosen[1]);el.classList.toggle('active',active===i);});syncWaveform();}
 function selectionBounds(){const a=times[phrase][chosen[0]][0],b=times[phrase][chosen[1]][1];return [Math.max(0,a),Math.min(PHRASES[phrase].duration,b)];}
-let clipUrl=null, clipOffset=0, cachedRecording=null, cachedBytes=null;
+let clipUrl=null, clipOffset=0;
 function playbackPosition(){return clipOffset+audio.currentTime;}
 function releaseClip(){
  if(clipUrl)URL.revokeObjectURL(clipUrl);
@@ -731,34 +731,51 @@ function useFullRecording(){
  audio.loop=false;
  audio.playbackRate=Number($('speed').value);
 }
-function selectionClip(from,to){
- const recording=PHRASES[phrase].audio;
- if(cachedRecording!==recording){
-  cachedBytes=Uint8Array.from(atob(recording.slice(recording.indexOf(',')+1)),c=>c.charCodeAt(0));
-  cachedRecording=recording;
+function selectionClip(buffer,from,to){
+ // Encode just the selected frames as 16-bit PCM so repeat stops at the cut.
+ const rate=buffer.sampleRate, channels=buffer.numberOfChannels;
+ const start=Math.round(from*rate), end=Math.min(buffer.length,Math.round(to*rate));
+ const size=(end-start)*channels*2;
+ if(size<=0)throw Error('Empty audio selection');
+ const wav=new DataView(new ArrayBuffer(44+size));
+ const tag=(offset,value)=>{for(let i=0;i<4;i++)wav.setUint8(offset+i,value.charCodeAt(i));};
+ const u32=(offset,value)=>wav.setUint32(offset,value,true);
+ const u16=(offset,value)=>wav.setUint16(offset,value,true);
+ tag(0,'RIFF');u32(4,36+size);tag(8,'WAVE');
+ tag(12,'fmt ');u32(16,16);u16(20,1);u16(22,channels);
+ u32(24,rate);u32(28,rate*channels*2);u16(32,channels*2);u16(34,16);
+ tag(36,'data');u32(40,size);
+ for(let c=0;c<channels;c++){
+  const samples=buffer.getChannelData(c);
+  for(let i=start;i<end;i++){
+   const value=Math.max(-1,Math.min(1,samples[i]));
+   wav.setInt16(44+2*((i-start)*channels+c),Math.round(value*32767),true);
+  }
  }
- // The bundled PCM WAVs have a 44-byte header followed by whole sample frames.
- const header=cachedBytes.slice(0,44), fields=new DataView(header.buffer);
- const rate=fields.getUint32(24,true), frameSize=fields.getUint16(32,true);
- const sampleByte=t=>44+Math.round(t*rate)*frameSize;
- const samples=cachedBytes.subarray(sampleByte(from),sampleByte(to));
- fields.setUint32(4,36+samples.length,true);
- fields.setUint32(40,samples.length,true);
- return new Blob([header,samples],{type:'audio/wav'});
+ return new Blob([wav],{type:'audio/wav'});
 }
 async function play(from,to,wholePhrase=false){
  if(!(to>from))return;
- cancelAnimationFrame(raf);audio.pause();
- const request=range={from,to};
- if(wholePhrase){
-  useFullRecording();audio.currentTime=from;
- }else{
-  const next=URL.createObjectURL(selectionClip(from,to));
-  audio.src=next;releaseClip();clipUrl=next;clipOffset=from;
-  audio.loop=loop;audio.playbackRate=Number($('speed').value);
- }
+ stop();
+ const request=range={from,to,pending:!wholePhrase};
  playing=true;$('pause').textContent=t('pause');
- try{await audio.play();}catch(e){
+ let buffer;
+ if(!wholePhrase){
+  try{buffer=await decodeRecording(PHRASES[phrase].audio);}
+  catch{ /* Fall back to timed playback of the original. */ }
+  if(range!==request||!playing)return;
+  request.pending=false;
+ }
+ try{
+  if(buffer){
+   const next=URL.createObjectURL(selectionClip(buffer,from,to));
+   audio.src=next;releaseClip();clipUrl=next;clipOffset=from;
+   audio.loop=loop;audio.playbackRate=Number($('speed').value);
+  }else{
+   useFullRecording();audio.currentTime=from;
+  }
+  await audio.play();
+ }catch(e){
   if(range===request&&playing){playing=false;$('pause').textContent=t('resume');alert(t('audioError'));}
   return;
  }
@@ -768,7 +785,7 @@ function tick(){cancelAnimationFrame(raf);const step=()=>{updateProgress();if(!p
 function updateProgress(){const dur=PHRASES[phrase].duration;$('seek').value=Math.min(1000,Math.round(1000*playbackPosition()/dur));$('currentTime').textContent=fmt(playbackPosition());paint();}
 $('playAll').onclick=()=>play(0,PHRASES[phrase].duration-0.03,true);
 $('playSelection').onclick=()=>play(...selectionBounds());
-$('pause').onclick=()=>{if(!playing){if(range&&playbackPosition()<range.to-0.05){playing=true;audio.play().then(tick).catch(()=>{});$('pause').textContent=t('pause');}else play(...selectionBounds());}else{playing=false;audio.pause();$('pause').textContent=t('resume');}};
+$('pause').onclick=()=>{if(range?.pending){stop();return;}if(!playing){if(range&&playbackPosition()<range.to-0.05){playing=true;audio.play().then(tick).catch(()=>{});$('pause').textContent=t('pause');}else play(...selectionBounds());}else{playing=false;audio.pause();$('pause').textContent=t('resume');}};
 $('repeat').onclick=()=>{loop=!loop;if(clipUrl)audio.loop=loop;$('repeat').textContent=t(loop?'repeatOn':'repeatOff');$('repeat').classList.toggle('on',loop);};
 $('speed').onchange=e=>audio.playbackRate=Number(e.target.value);
 $('seek').oninput=e=>{if(clipUrl){stop();useFullRecording();}audio.currentTime=PHRASES[phrase].duration*e.target.value/1000;updateProgress();};
